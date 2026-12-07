@@ -299,12 +299,57 @@ PlasmoidItem {
         onTriggered: root.refreshTrackUrl()
     }
 
+    // Kirigami.ImageColors (6.32) loads any non-icon string source on a worker
+    // thread, and its completion handler dereferences the *current* watcher
+    // (ImageColors::setSource lambda). Assigning `source` again while a load is
+    // in flight -- including "" -- nulls/replaces that watcher, and the
+    // cancelled one still emits finished: plasmashell SIGSEGVs. MPRIS artUrl
+    // churn (e.g. Zen's short-lived firefox-mpris/*.png) hits this easily. So
+    // `source` is never bound; it is assigned only after the previous load
+    // reported back via sourceChanged, and never cleared.
+    readonly property string wantedArtColorUrl: cfgEnabled ? trackArtUrl : ""
+    property string appliedArtColorUrl: ""
+    property bool artColorLoadInFlight: false
+
+    onWantedArtColorUrlChanged: artColorDebounce.restart()
+
+    function pumpArtColorSource() {
+        if (artColorLoadInFlight || !wantedArtColorUrl || wantedArtColorUrl === appliedArtColorUrl) {
+            return;
+        }
+        artColorLoadInFlight = true;
+        appliedArtColorUrl = wantedArtColorUrl;
+        artColorLoadWatchdog.restart();
+        albumColors.source = wantedArtColorUrl;
+    }
+
+    Timer {
+        // Coalesce bursts of artUrl changes into one load.
+        id: artColorDebounce
+        interval: 150
+        running: true // also picks up the initial URL (no onChanged at creation)
+        onTriggered: root.pumpArtColorSource()
+    }
+
+    Timer {
+        // Last resort if a load never reports back.
+        id: artColorLoadWatchdog
+        interval: 15000
+        onTriggered: {
+            root.artColorLoadInFlight = false;
+            root.pumpArtColorSource();
+        }
+    }
+
     Kirigami.ImageColors {
         id: albumColors
-        // Keep the source stable while a shared-cache lookup completes. Kirigami
-        // processes images asynchronously; clearing a pending source on every
-        // cache hit can crash plasmashell on the next artwork change.
-        source: root.cfgEnabled ? root.trackArtUrl : ""
+        // `source` is assigned only by root.pumpArtColorSource().
+        onSourceChanged: {
+            // Emitted by ImageColors once the async load has finished.
+            artColorLoadWatchdog.stop();
+            root.artColorLoadInFlight = false;
+            Qt.callLater(root.pumpArtColorSource);
+        }
     }
 
     readonly property color albumArtBaseColor: sharedAlbumArtReady
