@@ -2,6 +2,7 @@
 """Share Start/Stop state and in-flight lyric searches across widgets."""
 
 import argparse
+import concurrent.futures
 import fcntl
 import json
 import os
@@ -18,6 +19,26 @@ SERVICE = "org.kde.plasma.BetterLyrics.Control"
 PATH = "/org/kde/plasma/BetterLyrics/Control"
 SEARCH_TTL_SECONDS = 45
 SEARCH_MAX_ENTRIES = 24
+YOUTUBE_FALLBACK_DELAY_SECONDS = 0.85
+BRIDGE_GRACE_MS = 6500
+
+
+_LYRICS_SERVICE_MODULE = None
+_LYRICS_SERVICE_LOCK = threading.Lock()
+
+
+def _load_lyrics_service():
+    global _LYRICS_SERVICE_MODULE
+    if _LYRICS_SERVICE_MODULE is not None:
+        return _LYRICS_SERVICE_MODULE
+    with _LYRICS_SERVICE_LOCK:
+        if _LYRICS_SERVICE_MODULE is None:
+            ui_dir = str(Path(__file__).resolve().parent)
+            if ui_dir not in sys.path:
+                sys.path.insert(0, ui_dir)
+            import lyrics_service as module
+            _LYRICS_SERVICE_MODULE = module
+    return _LYRICS_SERVICE_MODULE
 
 
 class SearchCoordinator:
@@ -27,11 +48,19 @@ class SearchCoordinator:
         self.entries = {}
         self.dispatch = dispatch or self._dispatch
         self.clock = clock
+        self._active_key = ""
+        self._executor = None
+
+    def _get_executor(self):
+        if self._executor is None:
+            self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+        return self._executor
 
     def lookup(self, request, publish):
         key = request["key"]
         if not isinstance(key, str) or not key or len(key) > 4096:
             raise ValueError("invalid search key")
+        self._active_key = key
         now = self.clock()
         entry = self.entries.get(key)
         if entry and entry["finished_at"] is not None and now - entry["finished_at"] > SEARCH_TTL_SECONDS:
@@ -39,7 +68,14 @@ class SearchCoordinator:
             entry = None
         if entry is None:
             phases = ("fast", "rich", "youtube", "bridge") if request.get("video_id") else ("fast", "rich")
-            entry = {"results": {}, "phases": phases, "finished_at": None, "started_at": now}
+            entry = {
+                "results": {},
+                "phases": phases,
+                "finished_at": None,
+                "started_at": now,
+                "best_quality": -1,
+                "ready_event": threading.Event(),
+            }
             self.entries[key] = entry
             for phase in phases:
                 self.dispatch(request, phase, lambda payload, key=key, phase=phase:
@@ -53,8 +89,16 @@ class SearchCoordinator:
         if entry is None or phase in entry["results"]:
             return False
         entry["results"][phase] = payload
+        result_obj = payload.get("result") if isinstance(payload, dict) else None
+        if isinstance(result_obj, dict):
+            quality = int(result_obj.get("quality") or 0)
+            if quality > entry["best_quality"]:
+                entry["best_quality"] = quality
+                if quality >= 100:
+                    entry["ready_event"].set()
         if len(entry["results"]) == len(entry["phases"]):
             entry["finished_at"] = self.clock()
+            entry["ready_event"].set()
         publish(key, payload)
         return False  # GLib.idle_add must run this callback only once.
 
@@ -70,25 +114,50 @@ class SearchCoordinator:
     def _dispatch(self, request, phase, done):
         from gi.repository import GLib
 
+        key = request["key"]
+        entry = self.entries.get(key)
+
         def worker():
-            command = [sys.executable, str(Path(__file__).with_name("lyrics_service.py")),
-                       "--phase", phase, "--title", quote(request["title"], safe=""),
-                       "--artist", quote(request["artist"], safe=""),
-                       "--album", quote(request["album"], safe=""),
-                       "--duration", str(request["duration"]),
-                       "--video-id", quote(request["video_id"], safe=""),
-                       "--request-token", "shared"]
+            # Delay expensive YouTube HTML page scraping briefly; skip entirely if
+            # fast/bridge/rich already delivered top-ranked lyrics or a newer track started.
+            if phase == "youtube" and entry is not None:
+                entry["ready_event"].wait(YOUTUBE_FALLBACK_DELAY_SECONDS)
+                if entry["best_quality"] >= 100 or self._active_key != key:
+                    GLib.idle_add(done, {"ok": False, "phase": phase, "requestToken": "shared"})
+                    return
+            elif phase == "rich" and entry is not None and entry["best_quality"] >= 1000:
+                GLib.idle_add(done, {"ok": False, "phase": phase, "requestToken": "shared"})
+                return
             try:
-                process = subprocess.run(command, capture_output=True, text=True,
-                                         timeout=75 if phase == "bridge" else 40)
-                payload = json.loads(process.stdout.strip()) if process.returncode == 0 else None
+                service = _load_lyrics_service()
+                payload = service.run_phase(
+                    phase,
+                    title=request["title"],
+                    artist=request["artist"],
+                    album=request["album"],
+                    duration=request["duration"],
+                    video_id=request["video_id"],
+                    request_token="shared",
+                )
                 if not isinstance(payload, dict) or payload.get("phase") != phase:
                     raise ValueError("invalid backend response")
-            except (OSError, ValueError, subprocess.TimeoutExpired):
+            except Exception:
                 payload = {"ok": False, "phase": phase, "error": "BackendUnavailable"}
             GLib.idle_add(done, payload)
 
-        threading.Thread(target=worker, daemon=True).start()
+        if phase == "bridge":
+            # The Zen bridge may start a second web lookup until the tab has
+            # retained its result. Let the player finish first, without tying
+            # up a worker, and drop delayed requests for superseded tracks.
+            def after_player_lookup():
+                if self._active_key != key or self.entries.get(key) is not entry:
+                    done({"ok": False, "phase": phase, "requestToken": "shared"})
+                else:
+                    self._get_executor().submit(worker)
+                return False
+            GLib.timeout_add(BRIDGE_GRACE_MS, after_player_lookup)
+        else:
+            self._get_executor().submit(worker)
 
 
 def state_path():

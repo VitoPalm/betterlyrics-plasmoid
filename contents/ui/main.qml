@@ -41,17 +41,60 @@ PlasmoidItem {
     readonly property string globalControlScriptPath: decodeURIComponent(
         Qt.resolvedUrl("global_control.py").toString().replace(/^file:\/\//, ""))
 
+    function unwrapDbusString(reply) {
+        if (!reply || reply.value === undefined || reply.value === null) return "";
+        const val = reply.value && reply.value.value !== undefined ? reply.value.value : reply.value;
+        return val === undefined || val === null ? "" : String(val);
+    }
+
+    function applyGlobalStateJson(raw) {
+        try {
+            const state = JSON.parse(String(raw).trim());
+            if (typeof state.enabled !== "boolean" || !Number.isInteger(state.revision)
+                    || state.revision < root.globalRevision) return false;
+            root.globalRevision = state.revision;
+            root.globalEnabled = state.enabled;
+            root.globalStateReady = true;
+            return true;
+        } catch (error) {
+            return false;
+        }
+    }
+
     function globalControlCommand(value) {
         return "python3 '" + globalControlScriptPath.replace(/'/g, "'\\''") + "'"
             + (value === undefined ? "" : " --set " + (value ? "true" : "false"));
     }
 
     function refreshGlobalEnabled() {
-        globalControlReader.run(globalControlCommand());
+        DBus.SessionBus.asyncCall({
+            service: "org.kde.plasma.BetterLyrics.Control",
+            path: "/org/kde/plasma/BetterLyrics/Control",
+            iface: "org.kde.plasma.BetterLyrics.Control",
+            member: "GetState"
+        }, function(reply) {
+            if (!root.applyGlobalStateJson(root.unwrapDbusString(reply))) {
+                globalControlReader.run(globalControlCommand());
+            }
+        }, function() {
+            globalControlReader.run(globalControlCommand());
+        });
     }
 
     function setGlobalEnabled(value) {
-        globalControlReader.run(globalControlCommand(value));
+        DBus.SessionBus.asyncCall({
+            service: "org.kde.plasma.BetterLyrics.Control",
+            path: "/org/kde/plasma/BetterLyrics/Control",
+            iface: "org.kde.plasma.BetterLyrics.Control",
+            member: "SetEnabled",
+            arguments: [!!value]
+        }, function(reply) {
+            if (!root.applyGlobalStateJson(root.unwrapDbusString(reply))) {
+                globalControlReader.run(globalControlCommand(value));
+            }
+        }, function() {
+            globalControlReader.run(globalControlCommand(value));
+        });
     }
 
     function setEnabledForThisMode(value) {
@@ -63,14 +106,7 @@ PlasmoidItem {
         id: globalControlReader
         onExited: (cmd, exitCode, exitStatus, stdout, stderr) => {
             if (exitCode !== 0) return;
-            try {
-                const state = JSON.parse(stdout.trim());
-                if (typeof state.enabled !== "boolean" || !Number.isInteger(state.revision)
-                        || state.revision < root.globalRevision) return;
-                root.globalRevision = state.revision;
-                root.globalEnabled = state.enabled;
-                root.globalStateReady = true;
-            } catch (error) {}
+            root.applyGlobalStateJson(stdout);
         }
     }
 
@@ -168,32 +204,99 @@ PlasmoidItem {
     readonly property bool cfgRomanizationPrimary: Plasmoid.configuration.romanizationPrimary !== undefined
                                                     ? Plasmoid.configuration.romanizationPrimary : false
     readonly property bool cfgShowBothScripts: Plasmoid.configuration.showBothScripts !== false
-    // Optional shared color cache, with the artwork average as fallback.
+    // Shared MediaHub album color & track URL (single source of truth; avoids
+    // per-widget Kirigami.ImageColors on 1200x1200 artwork and subprocess polling).
     property color sharedAlbumArtColor: Kirigami.Theme.highlightColor
     property bool sharedAlbumArtReady: false
     property int colorLookupGeneration: 0
     property int colorRetryCount: 0
     property int colorInFlightGeneration: -1
 
+    function expectedColorKey() {
+        return encodeURIComponent(trackTitle + "\u001f" + trackArtist
+                                  + "\u001f" + trackArtUrl).replace(/'/g, "%27");
+    }
+
+    function applyHubColorJson(raw) {
+        if (root.inPanel || !root.cfgEnabled || !root.cfgUseAlbumColor) return;
+        try {
+            const record = JSON.parse(String(raw));
+            const picked = record.raw_color || record.color;
+            const expectedKey = root.expectedColorKey();
+            if (/^#[0-9a-fA-F]{6}$/.test(picked) && picked.toLowerCase() !== "#202326"
+                    && (!record.source_key || !expectedKey || record.source_key === expectedKey)) {
+                root.sharedAlbumArtColor = picked;
+                root.sharedAlbumArtReady = true;
+            }
+        } catch (error) {}
+    }
+
+    function applyHubStateJson(raw) {
+        if (!root.cfgEnabled) return;
+        try {
+            const state = JSON.parse(String(raw));
+            if (state.url && state.title === root.trackTitle
+                    && (!root.trackArtist || state.artist === root.trackArtist)
+                    && state.url !== root.trackUrl) {
+                root.trackUrl = state.url;
+            }
+            if (!root.inPanel && root.cfgUseAlbumColor && state.colorReady) {
+                const picked = state.rawColor || state.color;
+                const expectedKey = root.expectedColorKey();
+                if (/^#[0-9a-fA-F]{6}$/.test(picked) && picked.toLowerCase() !== "#202326"
+                        && (!state.sourceKey || !expectedKey || state.sourceKey === expectedKey)) {
+                    root.sharedAlbumArtColor = picked;
+                    root.sharedAlbumArtReady = true;
+                }
+            }
+        } catch (error) {}
+    }
+
+    DBus.SignalWatcher {
+        enabled: root.cfgEnabled
+        busType: DBus.BusType.Session
+        service: "org.vitopalmieri.MediaHub"
+        path: "/org/vitopalmieri/MediaHub"
+        iface: "org.vitopalmieri.MediaHub"
+        function dbusColorChanged(colorJson) {
+            root.applyHubColorJson(colorJson);
+        }
+        function dbusStateChanged(stateJson) {
+            root.applyHubStateJson(stateJson);
+        }
+    }
+
     function scheduleColorLookup() {
         colorLookupGeneration += 1;
         colorRetryCount = 0;
         colorRetryTimer.stop();
         sharedAlbumArtReady = false;
-        if (cfgEnabled && isPlaying && cfgUseAlbumColor) {
-            colorRetryTimer.interval = 16;
-            colorRetryTimer.restart();
+        if (!inPanel && cfgEnabled && isPlaying && cfgUseAlbumColor) {
+            refreshAlbumColor();
         }
     }
 
     function refreshAlbumColor() {
-        if (!cfgEnabled || !isPlaying || !cfgUseAlbumColor
-                || colorInFlightGeneration === colorLookupGeneration) return;
-        const key = encodeURIComponent(trackTitle + "\u001f" + trackArtist
-                                       + "\u001f" + trackArtUrl).replace(/'/g, "%27");
-        colorInFlightGeneration = colorLookupGeneration;
-        sharedColorReader.run("python3 '" + sharedColorScriptPath.replace(/'/g, "'\\''")
-                              + "' '" + key + "' --generation " + colorLookupGeneration);
+        if (inPanel || !cfgEnabled || !isPlaying || !cfgUseAlbumColor) return;
+        const generation = colorLookupGeneration;
+        const key = expectedColorKey();
+        DBus.SessionBus.asyncCall({
+            service: "org.vitopalmieri.MediaHub",
+            path: "/org/vitopalmieri/MediaHub",
+            iface: "org.vitopalmieri.MediaHub",
+            member: "GetColor",
+            arguments: [key]
+        }, function(reply) {
+            if (!root.cfgEnabled || generation !== root.colorLookupGeneration) return;
+            const raw = root.unwrapDbusString(reply);
+            if (raw) root.applyHubColorJson(raw);
+        }, function() {
+            // Fallback to file reader only if MediaHub D-Bus service is unavailable.
+            if (root.colorInFlightGeneration === generation || generation !== root.colorLookupGeneration) return;
+            root.colorInFlightGeneration = generation;
+            sharedColorReader.run("python3 '" + sharedColorScriptPath.replace(/'/g, "'\\''")
+                                  + "' '" + key + "' --generation " + generation);
+        });
     }
 
     RunCommand {
@@ -205,21 +308,14 @@ PlasmoidItem {
             if (!root.cfgEnabled || generation !== root.colorLookupGeneration) return;
             try {
                 const record = JSON.parse(stdout.trim());
-                const expectedKey = encodeURIComponent(root.trackTitle + "\u001f"
-                                                        + root.trackArtist + "\u001f"
-                                                        + root.trackArtUrl).replace(/'/g, "%27");
                 if (/^#[0-9a-fA-F]{6}$/.test(record.color)
-                        && record.source_key === expectedKey) {
+                        && record.source_key === root.expectedColorKey()) {
                     root.sharedAlbumArtColor = record.color;
                     root.sharedAlbumArtReady = true;
                 }
-            } catch (error) {
-                // Missing and legacy cache files fall back to ImageColors.
-            }
-            // The external writer may publish a temporary background color
-            // before the artwork average. Keep checking briefly after a hit.
-            if (root.colorRetryCount < 8) {
-                const delays = [250, 750, 1250, 1250, 1250, 1250, 1250, 1250];
+            } catch (error) {}
+            if (!root.sharedAlbumArtReady && root.colorRetryCount < 3) {
+                const delays = [500, 1500, 3000];
                 colorRetryTimer.interval = delays[root.colorRetryCount++];
                 colorRetryTimer.restart();
             }
@@ -228,18 +324,11 @@ PlasmoidItem {
 
     Timer {
         id: colorRetryTimer
-        interval: 16
+        interval: 500
         onTriggered: root.refreshAlbumColor()
     }
 
-    Timer {
-        interval: 15000
-        running: root.cfgEnabled && root.isPlaying && root.cfgUseAlbumColor
-        repeat: true
-        onTriggered: root.refreshAlbumColor()
-    }
-
-    // Direct DBus xesam:url reader to supply videoId for Unison
+    // Track URL lookup via MediaHub D-Bus (with get_track_url.py fallback only on D-Bus error)
     property int trackUrlLookupGeneration: 0
     property int trackUrlRetryCount: 0
     property int trackUrlInFlightGeneration: -1
@@ -255,8 +344,8 @@ PlasmoidItem {
             if (val && val !== root.trackUrl) {
                 root.trackUrl = val;
             }
-            if (!val && root.trackUrlRetryCount < 4) {
-                const delays = [250, 500, 1000, 2000];
+            if (!val && root.trackUrlRetryCount < 3) {
+                const delays = [500, 1000, 2000];
                 trackUrlRetryTimer.interval = delays[root.trackUrlRetryCount++];
                 trackUrlRetryTimer.restart();
             }
@@ -269,92 +358,46 @@ PlasmoidItem {
         trackUrlRetryTimer.stop();
         if (clearKnown !== false) trackUrl = "";
         if (cfgEnabled && isPlaying && trackTitle) {
-            trackUrlRetryTimer.interval = 16;
-            trackUrlRetryTimer.restart();
+            refreshTrackUrl();
         }
     }
 
     function refreshTrackUrl() {
-        if (!cfgEnabled || !isPlaying || !trackTitle
-                || trackUrlInFlightGeneration === trackUrlLookupGeneration) return;
-        const encodedTitle = encodeURIComponent(trackTitle).replace(/'/g, "%27");
-        const encodedArtist = encodeURIComponent(trackArtist).replace(/'/g, "%27");
-        trackUrlInFlightGeneration = trackUrlLookupGeneration;
-        trackUrlReader.run("python3 '" + trackUrlScriptPath.replace(/'/g, "'\\''") + "' '"
-                           + encodedTitle + "' '" + encodedArtist + "' --generation "
-                           + trackUrlLookupGeneration + " --pid "
-                           + Math.max(0, Number(player?.instancePid || 0)));
+        if (!cfgEnabled || !isPlaying || !trackTitle) return;
+        const generation = trackUrlLookupGeneration;
+        const pid = Math.max(0, Number(player?.instancePid || 0));
+        DBus.SessionBus.asyncCall({
+            service: "org.vitopalmieri.MediaHub",
+            path: "/org/vitopalmieri/MediaHub",
+            iface: "org.vitopalmieri.MediaHub",
+            member: "GetTrackUrl",
+            arguments: [trackTitle, trackArtist, new DBus.int32(pid)]
+        }, function(reply) {
+            if (!root.cfgEnabled || generation !== root.trackUrlLookupGeneration) return;
+            const val = root.unwrapDbusString(reply).trim();
+            if (val && val !== root.trackUrl) {
+                root.trackUrl = val;
+            }
+        }, function() {
+            if (root.trackUrlInFlightGeneration === generation || generation !== root.trackUrlLookupGeneration) return;
+            const encodedTitle = encodeURIComponent(trackTitle).replace(/'/g, "%27");
+            const encodedArtist = encodeURIComponent(trackArtist).replace(/'/g, "%27");
+            root.trackUrlInFlightGeneration = generation;
+            trackUrlReader.run("python3 '" + trackUrlScriptPath.replace(/'/g, "'\\''") + "' '"
+                               + encodedTitle + "' '" + encodedArtist + "' --generation "
+                               + generation + " --pid " + pid);
+        });
     }
 
     Timer {
         id: trackUrlRetryTimer
-        interval: 16
+        interval: 500
         onTriggered: root.refreshTrackUrl()
-    }
-
-    Timer {
-        interval: 15000
-        running: root.cfgEnabled && root.isPlaying && !!root.trackTitle
-        repeat: true
-        onTriggered: root.refreshTrackUrl()
-    }
-
-    // Kirigami.ImageColors (6.32) loads any non-icon string source on a worker
-    // thread, and its completion handler dereferences the *current* watcher
-    // (ImageColors::setSource lambda). Assigning `source` again while a load is
-    // in flight -- including "" -- nulls/replaces that watcher, and the
-    // cancelled one still emits finished: plasmashell SIGSEGVs. MPRIS artUrl
-    // churn (e.g. Zen's short-lived firefox-mpris/*.png) hits this easily. So
-    // `source` is never bound; it is assigned only after the previous load
-    // reported back via sourceChanged, and never cleared.
-    readonly property string wantedArtColorUrl: cfgEnabled ? trackArtUrl : ""
-    property string appliedArtColorUrl: ""
-    property bool artColorLoadInFlight: false
-
-    onWantedArtColorUrlChanged: artColorDebounce.restart()
-
-    function pumpArtColorSource() {
-        if (artColorLoadInFlight || !wantedArtColorUrl || wantedArtColorUrl === appliedArtColorUrl) {
-            return;
-        }
-        artColorLoadInFlight = true;
-        appliedArtColorUrl = wantedArtColorUrl;
-        artColorLoadWatchdog.restart();
-        albumColors.source = wantedArtColorUrl;
-    }
-
-    Timer {
-        // Coalesce bursts of artUrl changes into one load.
-        id: artColorDebounce
-        interval: 150
-        running: true // also picks up the initial URL (no onChanged at creation)
-        onTriggered: root.pumpArtColorSource()
-    }
-
-    Timer {
-        // Last resort if a load never reports back.
-        id: artColorLoadWatchdog
-        interval: 15000
-        onTriggered: {
-            root.artColorLoadInFlight = false;
-            root.pumpArtColorSource();
-        }
-    }
-
-    Kirigami.ImageColors {
-        id: albumColors
-        // `source` is assigned only by root.pumpArtColorSource().
-        onSourceChanged: {
-            // Emitted by ImageColors once the async load has finished.
-            artColorLoadWatchdog.stop();
-            root.artColorLoadInFlight = false;
-            Qt.callLater(root.pumpArtColorSource);
-        }
     }
 
     readonly property color albumArtBaseColor: sharedAlbumArtReady
                                                 ? sharedAlbumArtColor
-                                                : (albumColors.average || Kirigami.Theme.highlightColor)
+                                                : Kirigami.Theme.highlightColor
     readonly property var albumArtBrightness: Kirigami.ColorUtils.brightnessForColor(albumArtBaseColor)
     readonly property color readableAlbumColor: Kirigami.ColorUtils.tintWithAlpha(
                                                      albumArtBaseColor,
@@ -701,7 +744,7 @@ PlasmoidItem {
 
     Timer {
         id: positionProbeTimer
-        interval: 250
+        interval: 1000
         running: root.cfgEnabled && root.isPlaying && root.lyricsList.length > 0
                  && (!root.inPanel || root.expanded
                      || Plasmoid.formFactor === PlasmaCore.Types.Horizontal)
@@ -895,9 +938,38 @@ PlasmoidItem {
                                          LyricsService.extractVideoId(trackUrl)]);
         sharedCompletedPhases = ({});
         sharedLookupActive = true;
-        // The session service performs each phase once and broadcasts results
-        // to every instance waiting for this track.
-        sharedLyricsReader.run(sharedLookupCommand(sharedLookupKey));
+        // Call the shared session service directly over D-Bus (zero client python3 forks).
+        const lookupKey = sharedLookupKey;
+        const lookupPayload = JSON.stringify({
+            key: lookupKey,
+            title: trackTitle,
+            artist: trackArtist,
+            album: trackAlbum,
+            duration: Math.max(0, trackDuration),
+            video_id: LyricsService.extractVideoId(trackUrl)
+        });
+        DBus.SessionBus.asyncCall({
+            service: "org.kde.plasma.BetterLyrics.Control",
+            path: "/org/kde/plasma/BetterLyrics/Control",
+            iface: "org.kde.plasma.BetterLyrics.Control",
+            member: "Lookup",
+            arguments: [lookupPayload]
+        }, function(reply) {
+            if (!root.sharedLookupActive || lookupKey !== root.sharedLookupKey) return;
+            try {
+                const response = JSON.parse(root.unwrapDbusString(reply).trim());
+                if (response.key !== lookupKey || !Array.isArray(response.results)
+                        || response.expected !== root.pendingBackendPhases +
+                            Object.keys(root.sharedCompletedPhases).length)
+                    throw new Error("Invalid shared lookup response");
+                for (const payload of response.results) root.sharedPhaseResult(lookupKey, payload);
+            } catch (error) {
+                sharedLyricsReader.run(sharedLookupCommand(lookupKey));
+            }
+        }, function() {
+            if (!root.sharedLookupActive || lookupKey !== root.sharedLookupKey) return;
+            sharedLyricsReader.run(sharedLookupCommand(lookupKey));
+        });
     }
 
     function updateActiveLine() {

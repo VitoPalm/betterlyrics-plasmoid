@@ -85,8 +85,12 @@ Item {
 
     readonly property double maxAvailableWidth: Math.max(24, lineRoot.width - 24)
 
-    readonly property var textRows: LyricLayout.textRows(lineWords, maxAvailableWidth, textWidth)
-    readonly property var partRows: LyricLayout.partRows(lineParts, maxAvailableWidth, textWidth)
+    readonly property var textRows: (!isInstrumental && !hasParts)
+                                    ? LyricLayout.textRows(lineWords, maxAvailableWidth, textWidth)
+                                    : []
+    readonly property var partRows: (!isInstrumental && hasParts)
+                                    ? LyricLayout.partRows(lineParts, maxAvailableWidth, textWidth)
+                                    : []
     readonly property var visibleTextRows: previewFirstRow ? textRows.slice(0, 1) : textRows
     readonly property var visiblePartRows: previewFirstRow ? partRows.slice(0, 1) : partRows
 
@@ -157,38 +161,54 @@ Item {
         id: contentLoader
         width: parent.width
         anchors.horizontalCenter: parent.horizontalCenter
-        height: {
-            if (lineRoot.isInstrumental) return instItem.implicitHeight;
-            if (lineRoot.hasParts) {
-                return lineRoot.shouldWrap ? syllablesWrappedColumn.implicitHeight : flowItem.implicitHeight;
-            }
-            return lineRoot.shouldWrap ? plainTextWrappedColumn.implicitHeight : singleTextContainer.implicitHeight;
-        }
+        height: branchLoader.item ? branchLoader.item.implicitHeight : 0
         implicitHeight: height
         y: lineRoot.scrollOverflow > 0 && lineRoot.isLineActive
            ? -lineRoot.scrollOverflow * lineRoot.timeProgress : 0
 
-        // 1. Instrumental break
-        InstrumentalIndicator {
-            id: instItem
-            visible: lineRoot.isInstrumental
-            anchors.centerIn: parent
-            startTimeMs: lineRoot.startTimeMs
-            durationMs: lineRoot.durationMs
-            currentPositionMs: lineRoot.currentPositionMs
-            isLineActive: lineRoot.isLineActive
-            playbackActive: lineRoot.playbackActive
-            activeColor: lineRoot.activeColor
-            inactiveColor: lineRoot.inactiveColor
-            fontSize: lineRoot.renderedFontSize
-            enableShadow: lineRoot.enableShadow
-        }
-
-        // 2. Syllable/word-synced flow: Single Row (strictly horizontally centered)
-        Item {
-            id: flowItem
-            visible: !lineRoot.isInstrumental && lineRoot.hasParts && !lineRoot.shouldWrap
+        // Instantiate only the single active presentation branch per line instead
+        // of constructing all five branches (and duplicate WordDelegate repeaters).
+        Loader {
+            id: branchLoader
             width: parent.width
+            sourceComponent: {
+                if (lineRoot.isInstrumental) return instrumentalBranch;
+                if (lineRoot.hasParts) {
+                    return lineRoot.shouldWrap ? wrappedPartsBranch : singlePartsBranch;
+                }
+                return lineRoot.shouldWrap ? wrappedPlainBranch : singlePlainBranch;
+            }
+        }
+    }
+
+    // 1. Instrumental break
+    Component {
+        id: instrumentalBranch
+        Item {
+            width: parent ? parent.width : lineRoot.width
+            height: instItem.implicitHeight
+            implicitHeight: instItem.implicitHeight
+            InstrumentalIndicator {
+                id: instItem
+                anchors.centerIn: parent
+                startTimeMs: lineRoot.startTimeMs
+                durationMs: lineRoot.durationMs
+                currentPositionMs: lineRoot.currentPositionMs
+                isLineActive: lineRoot.isLineActive
+                playbackActive: lineRoot.playbackActive
+                activeColor: lineRoot.activeColor
+                inactiveColor: lineRoot.inactiveColor
+                fontSize: lineRoot.renderedFontSize
+                enableShadow: lineRoot.enableShadow
+            }
+        }
+    }
+
+    // 2. Syllable/word-synced flow: Single Row (strictly horizontally centered)
+    Component {
+        id: singlePartsBranch
+        Item {
+            width: parent ? parent.width : lineRoot.width
             height: singleWordsRow.implicitHeight
             implicitHeight: singleWordsRow.implicitHeight
 
@@ -219,13 +239,14 @@ Item {
                 }
             }
         }
+    }
 
-        // 3. Syllable/word-synced flow: as many timed rows as the width needs.
+    // 3. Syllable/word-synced flow: as many timed rows as the width needs.
+    Component {
+        id: wrappedPartsBranch
         Column {
             id: syllablesWrappedColumn
-            visible: !lineRoot.isInstrumental && lineRoot.hasParts && lineRoot.shouldWrap
-            width: parent.width
-            anchors.horizontalCenter: parent.horizontalCenter
+            width: parent ? parent.width : lineRoot.width
             spacing: Math.round(lineRoot.renderedFontSize * 0.15)
 
             Repeater {
@@ -262,12 +283,13 @@ Item {
                 }
             }
         }
+    }
 
-        // 4. Line-synced standard text: Single Row (with soft vertical drop shadows)
+    // 4. Line-synced standard text: Single Row (with soft vertical drop shadows)
+    Component {
+        id: singlePlainBranch
         Item {
-            id: singleTextContainer
-            visible: !lineRoot.isInstrumental && !lineRoot.hasParts && !lineRoot.shouldWrap
-            width: parent.width
+            width: parent ? parent.width : lineRoot.width
             height: singleText.implicitHeight
             implicitHeight: singleText.implicitHeight
 
@@ -334,13 +356,14 @@ Item {
                 }
             }
         }
+    }
 
-        // 5. Line-synced text: each rendered row stays centered.
+    // 5. Line-synced text: each rendered row stays centered.
+    Component {
+        id: wrappedPlainBranch
         Column {
             id: plainTextWrappedColumn
-            visible: !lineRoot.isInstrumental && !lineRoot.hasParts && lineRoot.shouldWrap
-            width: parent.width
-            anchors.horizontalCenter: parent.horizontalCenter
+            width: parent ? parent.width : lineRoot.width
             spacing: Math.round(lineRoot.renderedFontSize * 0.15)
 
             Repeater {

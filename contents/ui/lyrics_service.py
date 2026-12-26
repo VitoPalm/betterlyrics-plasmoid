@@ -494,11 +494,16 @@ class CloneDecoder:
         return decoder.read_value()
 
 
-def snappy_uncompress(raw: bytes) -> bytes:
+@lru_cache(maxsize=1)
+def _snappy_lib():
     library = ctypes.util.find_library("snappy")
     if not library:
         raise RuntimeError("libsnappy is unavailable")
-    snappy = ctypes.CDLL(library)
+    return ctypes.CDLL(library)
+
+
+def snappy_uncompress(raw: bytes) -> bytes:
+    snappy = _snappy_lib()
     length = ctypes.c_size_t()
     source = ctypes.create_string_buffer(raw)
     if snappy.snappy_uncompressed_length(source, len(raw), ctypes.byref(length)) != 0:
@@ -509,31 +514,88 @@ def snappy_uncompress(raw: bytes) -> bytes:
     return destination.raw[:length.value]
 
 
+def encode_idb_key(text: str) -> bytes:
+    return b"\x30" + bytes((value + 1) & 0xFF for value in text.encode("utf-8"))
+
+
 def decode_idb_key(raw: bytes):
     if not raw or raw[0] != 0x30:
         return None
     return bytes((value - 1) & 0xFF for value in raw[1:]).decode("utf-8", "replace")
 
 
+_PROFILE_UUID_CACHE: dict[Path, tuple[float, str | None]] = {}
+
+
+def _extension_uuid_for_profile(profile_dir: Path) -> str | None:
+    prefs = profile_dir / "prefs.js"
+    try:
+        mtime = prefs.stat().st_mtime
+    except OSError:
+        return None
+    cached = _PROFILE_UUID_CACHE.get(prefs)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    uuid_val = None
+    try:
+        text = prefs.read_text(encoding="utf-8", errors="replace")
+        match = re.search(r'user_pref\("extensions\.webextensions\.uuids",\s*"((?:\\.|[^"\\])*)"\)', text)
+        if match:
+            mapping = json.loads(json.loads(f'"{match.group(1)}"'))
+            if isinstance(mapping, dict) and isinstance(mapping.get(EXTENSION_ID), str):
+                uuid_val = mapping[EXTENSION_ID]
+    except (OSError, ValueError):
+        uuid_val = None
+    _PROFILE_UUID_CACHE[prefs] = (mtime, uuid_val)
+    return uuid_val
+
+
 def zen_database_paths():
     roots = [Path.home() / ".var/app/app.zen_browser.zen/.zen", Path.home() / ".zen"]
-    found = []
+    targeted = []
+    fallback = []
     for root in roots:
-        if root.exists():
-            found.extend(root.glob(f"*/storage/default/moz-extension+++*/idb/{EXTENSION_DB_NAME}"))
+        if not root.exists():
+            continue
+        for profile in root.iterdir():
+            if not profile.is_dir():
+                continue
+            ext_uuid = _extension_uuid_for_profile(profile)
+            if ext_uuid:
+                matches = list(profile.glob(f"storage/default/moz-extension+++{ext_uuid}*/idb/{EXTENSION_DB_NAME}"))
+                if matches:
+                    targeted.extend(matches)
+                    continue
+            fallback.extend(profile.glob(f"storage/default/moz-extension+++*/idb/{EXTENSION_DB_NAME}"))
+    found = targeted if targeted else fallback
     return sorted(found, key=lambda item: item.stat().st_mtime, reverse=True)
 
 
 def read_zen_storage(keys: set[str]):
     remaining, values = set(keys), {}
+    if not remaining:
+        return values
     for database in zen_database_paths():
         if not remaining:
             break
         try:
             uri = database.resolve().as_uri() + "?mode=ro&immutable=1"
             with contextlib.closing(sqlite3.connect(uri, uri=True)) as connection:
-                for raw_key, raw_value in connection.execute("SELECT key, data FROM object_data"):
-                    key = decode_idb_key(bytes(raw_key))
+                encoded_map = {encode_idb_key(k): k for k in remaining}
+                placeholders = ",".join("?" for _ in encoded_map)
+                params = [sqlite3.Binary(b) for b in encoded_map]
+                try:
+                    rows = connection.execute(
+                        f"SELECT key, data FROM object_data WHERE object_store_id = 1 AND key IN ({placeholders})",
+                        params,
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    rows = connection.execute(
+                        f"SELECT key, data FROM object_data WHERE key IN ({placeholders})",
+                        params,
+                    ).fetchall()
+                for raw_key, raw_value in rows:
+                    key = encoded_map.get(bytes(raw_key)) or decode_idb_key(bytes(raw_key))
                     if key in remaining:
                         try:
                             values[key] = CloneDecoder.decode(bytes(raw_value))
@@ -1100,6 +1162,26 @@ class Metadata:
                     self.duration_ms = self.duration * 1000
             except (ValueError, TypeError):
                 pass
+
+
+def run_phase(phase: str, *, title: str, artist: str = "", album: str = "",
+              duration: float = 0, video_id: str = "", request_token: str = "shared") -> dict:
+    args = argparse.Namespace(
+        phase=phase,
+        title=urllib.parse.quote(title or "", safe=""),
+        artist=urllib.parse.quote(artist or "", safe=""),
+        album=urllib.parse.quote(album or "", safe=""),
+        duration=float(duration or 0),
+        video_id=urllib.parse.quote(video_id or "", safe=""),
+        request_token=request_token,
+    )
+    meta = Metadata(args)
+    try:
+        output = {"fast": fast_phase, "rich": rich_phase, "youtube": youtube_phase,
+                  "bridge": bridge_phase}[phase](meta)
+        return {"ok": bool(output), "phase": phase, "requestToken": request_token, "result": output}
+    except Exception as error:  # Network errors can contain the JWT-bearing request URL.
+        return {"ok": False, "phase": phase, "requestToken": request_token, "error": type(error).__name__}
 
 
 def main():
