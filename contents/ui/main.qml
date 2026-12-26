@@ -1070,6 +1070,18 @@ PlasmoidItem {
             activeLineIndex = 0;
             return;
         }
+        // O(1) fast path: during steady 30Hz karaoke ticks, pos almost always
+        // remains within the current active line's [start, end) window.
+        if (activeLineIndex >= 0 && activeLineIndex < lyricsList.length) {
+            var cur = lyricsList[activeLineIndex];
+            var curStart = cur.startTimeMs;
+            var curEnd = curStart + cur.durationMs;
+            if (pos >= curStart && pos < curEnd) {
+                if (activeLineIndex === 0) return;
+                var prev = lyricsList[activeLineIndex - 1];
+                if (pos >= prev.startTimeMs + prev.durationMs) return;
+            }
+        }
         var found = 0;
 
         for (var i = 0; i < lyricsList.length; i++) {
