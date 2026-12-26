@@ -439,6 +439,7 @@ PlasmoidItem {
 
     // Lyrics data
     property var lyricsList: []
+    property var lyricsMaxPrevEndMs: []
     property string lyricsSource: ""
     property string lyricsSyncType: ""
     property bool isLoadingLyrics: false
@@ -719,9 +720,10 @@ PlasmoidItem {
                 const halfPoll = calibrationLastPollAt > 0
                     ? Math.min(40, Math.max(0, (now - calibrationLastPollAt) / 2))
                     : 20;
+                const rate = Math.max(0.1, Number(player?.rate || positionPlaybackRate || 1));
                 positionIsQuantized = true;
                 stopPositionCalibration();
-                resetPositionClock(sample + halfPoll, now);
+                resetPositionClock(sample + halfPoll * rate, now);
                 return;
             } else if (sample !== calibrationBaseSampleMs) {
                 // Seeked while calibrating; restart boundary capture from the new position.
@@ -808,7 +810,9 @@ PlasmoidItem {
         repeat: true
         onTriggered: {
             const now = Date.now();
-            if (now - root.calibrationStartedAt > 1600) {
+            const rate = Math.max(0.1, root.positionPlaybackRate || 1);
+            const maxWindowMs = Math.min(6000, Math.ceil(1600 / rate));
+            if (now - root.calibrationStartedAt > maxWindowMs) {
                 root.stopPositionCalibration();
                 return;
             }
@@ -850,12 +854,22 @@ PlasmoidItem {
             const now = Date.now();
             if (root.awaitingTrackPositionSample) {
                 const sample = Math.max(0, Number(root.player?.position || 0) / 1000.0);
-                root.resetPositionClock(sample, now);
-                if (LyricsService.isWholeSecondSample(sample)) {
-                    root.calibrationBaseSampleMs = sample;
+                root.awaitingTrackPositionSample = false;
+                if (root.positionNeedsCalibration && LyricsService.isWholeSecondSample(sample)
+                        && root.calibrationBaseSampleMs >= 0
+                        && sample > root.calibrationBaseSampleMs
+                        && sample - root.calibrationBaseSampleMs <= 2000) {
+                    // Initial refresh matched cached position, so this first
+                    // signal IS the k -> k+1s calibration boundary.
+                    root.updatePositionClock(now, false);
                 } else {
-                    root.positionIsQuantized = false;
-                    root.stopPositionCalibration();
+                    root.resetPositionClock(sample, now);
+                    if (LyricsService.isWholeSecondSample(sample)) {
+                        root.calibrationBaseSampleMs = sample;
+                    } else {
+                        root.positionIsQuantized = false;
+                        root.stopPositionCalibration();
+                    }
                 }
             } else if (root.lyricsList.length === 0) {
                 root.updatePositionClock(now, false);
@@ -878,7 +892,17 @@ PlasmoidItem {
 
     onActiveLineIndexChanged: scheduleTimelineWake()
     onActiveLineHasPartsChanged: scheduleTimelineWake()
-    onLyricsListChanged: refreshTimeline()
+    onLyricsListChanged: {
+        const prefixMax = new Array(lyricsList ? lyricsList.length : 0);
+        let maxEnd = 0;
+        for (let i = 0; i < prefixMax.length; i++) {
+            prefixMax[i] = maxEnd;
+            const end = (lyricsList[i].startTimeMs || 0) + (lyricsList[i].durationMs || 0);
+            if (end > maxEnd) maxEnd = end;
+        }
+        lyricsMaxPrevEndMs = prefixMax;
+        refreshTimeline();
+    }
     onExpandedChanged: {
         if (root.expanded && root.cfgEnabled && root.isPlaying) {
             player?.updatePosition();
@@ -943,7 +967,7 @@ PlasmoidItem {
         pendingBackendPhases = 0;
         if (cfgEnabled) {
             if (isPlaying) {
-                resetPositionClock((player?.position || 0) / 1000.0, Date.now());
+                reanchorForTrack();
                 scheduleTrackUrlLookup();
                 scheduleColorLookup();
                 triggerSongChange(true);
@@ -1071,15 +1095,15 @@ PlasmoidItem {
             return;
         }
         // O(1) fast path: during steady 30Hz karaoke ticks, pos almost always
-        // remains within the current active line's [start, end) window.
+        // remains within the current active line's [start, end) window and past
+        // every earlier line's end time.
         if (activeLineIndex >= 0 && activeLineIndex < lyricsList.length) {
             var cur = lyricsList[activeLineIndex];
             var curStart = cur.startTimeMs;
             var curEnd = curStart + cur.durationMs;
-            if (pos >= curStart && pos < curEnd) {
-                if (activeLineIndex === 0) return;
-                var prev = lyricsList[activeLineIndex - 1];
-                if (pos >= prev.startTimeMs + prev.durationMs) return;
+            if (pos >= curStart && pos < curEnd
+                    && (activeLineIndex === 0 || pos >= (lyricsMaxPrevEndMs[activeLineIndex] || 0))) {
+                return;
             }
         }
         var found = 0;
