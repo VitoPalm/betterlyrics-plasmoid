@@ -426,6 +426,11 @@ PlasmoidItem {
     property double positionPlaybackRate: 1
     property bool positionClockInitialized: false
     property bool awaitingTrackPositionSample: false
+    property bool positionIsQuantized: false
+    property bool positionNeedsCalibration: false
+    property double calibrationStartedAt: 0
+    property double calibrationBaseSampleMs: -1
+    property double calibrationLastPollAt: 0
 
     // Positive settings delay lyrics; negative settings advance them. This is
     // the same direction used by Better Lyrics' browser extension.
@@ -673,15 +678,60 @@ PlasmoidItem {
         return trackDuration > 0 ? Math.min(projected, trackDuration * 1000) : projected;
     }
 
+    function startPositionCalibration(now) {
+        if (!cfgEnabled || !isPlaying) return;
+        const ts = now || Date.now();
+        positionNeedsCalibration = true;
+        calibrationStartedAt = ts;
+        calibrationBaseSampleMs = -1;
+        calibrationLastPollAt = ts;
+    }
+
+    function stopPositionCalibration() {
+        positionNeedsCalibration = false;
+        calibrationBaseSampleMs = -1;
+    }
+
     function reanchorForTrack() {
         if (!cfgEnabled || !isPlaying) return;
-        resetPositionClock((player?.position || 0) / 1000.0, Date.now());
+        const now = Date.now();
+        positionIsQuantized = false;
+        resetPositionClock((player?.position || 0) / 1000.0, now);
         awaitingTrackPositionSample = true;
+        startPositionCalibration(now);
         player?.updatePosition();
     }
 
     function updatePositionClock(now, force) {
         const sample = Math.max(0, Number(root.player?.position || 0) / 1000.0);
+        const wholeSecond = LyricsService.isWholeSecondSample(sample);
+        if (!wholeSecond) {
+            positionIsQuantized = false;
+            if (positionNeedsCalibration) stopPositionCalibration();
+        }
+
+        if (positionNeedsCalibration && wholeSecond && !force) {
+            if (calibrationBaseSampleMs < 0) {
+                calibrationBaseSampleMs = sample;
+            } else if (sample > calibrationBaseSampleMs && sample - calibrationBaseSampleMs <= 2000) {
+                // Caught an exact floor(t) -> floor(t)+1s transition; anchor to
+                // the midpoint of the short calibration poll window (~±20ms).
+                const halfPoll = calibrationLastPollAt > 0
+                    ? Math.min(40, Math.max(0, (now - calibrationLastPollAt) / 2))
+                    : 20;
+                positionIsQuantized = true;
+                stopPositionCalibration();
+                resetPositionClock(sample + halfPoll, now);
+                return;
+            } else if (sample !== calibrationBaseSampleMs) {
+                // Seeked while calibrating; restart boundary capture from the new position.
+                calibrationBaseSampleMs = sample;
+                calibrationStartedAt = now;
+                resetPositionClock(sample, now);
+                return;
+            }
+        }
+
         if (force || !positionClockInitialized) {
             resetPositionClock(sample, now);
             return;
@@ -689,12 +739,18 @@ PlasmoidItem {
 
         const projected = projectPositionAt(now);
         if (sample !== lastMprisPositionMs) {
-            const corrected = LyricsService.reconcilePositionMs(projected, sample, 45, 1200);
+            const corrected = positionIsQuantized
+                ? LyricsService.reconcileQuantizedPositionMs(projected, sample, 45, 1200)
+                : LyricsService.reconcilePositionMs(projected, sample, 45, 1200);
+            const snapped = Math.abs(corrected - projected) > 45;
             positionAnchorMs = corrected;
             positionAnchorTime = now;
             currentTrackPositionMs = corrected;
             lastMprisPositionMs = sample;
             lastUpdateTime = now;
+            if (snapped && wholeSecond) {
+                startPositionCalibration(now);
+            }
         } else {
             currentTrackPositionMs = projected;
         }
@@ -742,6 +798,26 @@ PlasmoidItem {
         }
     }
 
+    // Short-lived boundary probe for whole-second MPRIS players (Firefox/Zen).
+    // Runs for at most ~1.6s on track start, resume, or seek until one integer
+    // second transition is observed, then stops completely.
+    Timer {
+        id: positionCalibrationTimer
+        interval: 40
+        running: root.cfgEnabled && root.isPlaying && root.positionNeedsCalibration
+        repeat: true
+        onTriggered: {
+            const now = Date.now();
+            if (now - root.calibrationStartedAt > 1600) {
+                root.stopPositionCalibration();
+                return;
+            }
+            root.calibrationLastPollAt = now;
+            root.player?.updatePosition();
+            root.updatePositionClock(now, false);
+        }
+    }
+
     Timer {
         id: positionProbeTimer
         interval: 1000
@@ -771,10 +847,18 @@ PlasmoidItem {
         }
         function onPositionChanged() {
             if (!root.cfgEnabled || !root.isPlaying) return;
+            const now = Date.now();
             if (root.awaitingTrackPositionSample) {
-                root.resetPositionClock((root.player?.position || 0) / 1000.0, Date.now());
+                const sample = Math.max(0, Number(root.player?.position || 0) / 1000.0);
+                root.resetPositionClock(sample, now);
+                if (LyricsService.isWholeSecondSample(sample)) {
+                    root.calibrationBaseSampleMs = sample;
+                } else {
+                    root.positionIsQuantized = false;
+                    root.stopPositionCalibration();
+                }
             } else if (root.lyricsList.length === 0) {
-                root.updatePositionClock(Date.now(), false);
+                root.updatePositionClock(now, false);
             }
             if (root.lyricsList.length > 0) root.refreshTimeline();
         }
@@ -786,6 +870,7 @@ PlasmoidItem {
             root.positionAnchorTime = now;
             root.positionPlaybackRate = Math.max(0.1, Number(root.player?.rate || 1));
             root.currentTrackPositionMs = projected;
+            root.startPositionCalibration(now);
             root.player?.updatePosition();
             root.refreshTimeline();
         }
@@ -878,13 +963,15 @@ PlasmoidItem {
             activeLineIndex = -1;
             trackUrl = "";
             positionClockInitialized = false;
+            positionIsQuantized = false;
+            stopPositionCalibration();
             sharedAlbumArtReady = false;
         }
     }
     onIsPlayingChanged: {
         if (!cfgEnabled) return;
         if (isPlaying) {
-            resetPositionClock((player?.position || 0) / 1000.0, Date.now());
+            reanchorForTrack();
             const key = JSON.stringify([Number(player?.instancePid || 0), trackTitle,
                                         trackArtist, Math.round(trackDuration), trackUrl]);
             if (lyricsList.length === 0 || key !== lastLoadedTrackKey) {
@@ -902,6 +989,7 @@ PlasmoidItem {
             colorRetryTimer.stop();
             isLoadingLyrics = false;
             positionClockInitialized = false;
+            stopPositionCalibration();
         }
     }
 
