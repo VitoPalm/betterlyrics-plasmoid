@@ -106,9 +106,10 @@ Item {
             id: highlightClip
             x: 0
             y: 0
+            visible: wordRoot.wordProgress > 0
             width: baseLabel.width * wordRoot.wordProgress
             height: baseLabel.height
-            clip: true
+            clip: wordRoot.wordProgress < 1
 
             Text {
                 width: baseLabel.width

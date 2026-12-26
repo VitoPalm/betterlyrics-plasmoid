@@ -93,6 +93,33 @@ function reconcilePositionMs(projectedPositionMs, samplePositionMs, maxCorrectio
     return Math.max(0, projected + Math.max(-maxCorrectionMs, Math.min(maxCorrectionMs, difference)));
 }
 
+function isWholeSecondSample(positionMs) {
+    var pos = Number(positionMs);
+    if (!isFinite(pos) || pos < 0) return false;
+    return Math.abs(pos - Math.round(pos / 1000) * 1000) < 1;
+}
+
+// Firefox/Zen MPRIS truncates Position to whole seconds (floor(t)). A sample S
+// is consistent with any true playback time in [S, S + 1000). Once the local
+// clock is boundary-calibrated, keep it untouched while inside [S - 80, S + 1080]
+// so 1-second polling never drags it back toward floor(t).
+function reconcileQuantizedPositionMs(projectedPositionMs, samplePositionMs, maxCorrectionMs, snapThresholdMs) {
+    var projected = Number(projectedPositionMs) || 0;
+    var sample = Number(samplePositionMs) || 0;
+    var jitterMs = 80;
+    var lower = sample - jitterMs;
+    var upper = sample + 1000 + jitterMs;
+    if (projected >= lower && projected <= upper) {
+        return Math.max(0, projected);
+    }
+    var target = projected < lower ? sample : (sample + 1000);
+    var difference = target - projected;
+    if (Math.abs(difference) >= snapThresholdMs) {
+        return Math.max(0, sample);
+    }
+    return Math.max(0, projected + Math.max(-maxCorrectionMs, Math.min(maxCorrectionMs, difference)));
+}
+
 function parseTTMLTime(t) {
     if (!t) return 0;
     if (typeof t === "number") return t;

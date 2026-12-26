@@ -62,6 +62,12 @@ assert.equal(context.adjustedPositionMs(10000, 250), 9750); // positive = later
 assert.equal(context.adjustedPositionMs(10000, -250), 10250); // negative = earlier
 assert.equal(context.reconcilePositionMs(10000, 9900, 45, 1200), 9955);
 assert.equal(context.reconcilePositionMs(10000, 7000, 45, 1200), 7000); // seek
+assert.equal(context.isWholeSecondSample(45000), true);
+assert.equal(context.isWholeSecondSample(45250), false);
+assert.equal(context.reconcileQuantizedPositionMs(45620, 45000, 45, 1200), 45620); // inside [S, S+1000) stays untouched
+assert.equal(context.reconcileQuantizedPositionMs(44800, 45000, 45, 1200), 44845); // behind S nudges forward
+assert.equal(context.reconcileQuantizedPositionMs(46200, 45000, 45, 1200), 46155); // ahead of S+1000 nudges back
+assert.equal(context.reconcileQuantizedPositionMs(45620, 40000, 45, 1200), 40000); // seek snaps
 
 const timeline = [
     { startTimeMs: 1000, durationMs: 1500 },
