@@ -53,6 +53,17 @@ function cleanLyricText(value, collapseWhitespace) {
 // A positive value means what the UI says: render the lyrics later. Keeping
 // this conversion in one place prevents line selection and word fill from
 // accidentally using opposite offset signs.
+// Read a stored lyric delay written by any earlier version:
+//   0: added to the playback position, so negative meant later (default -150)
+//   1: positive means later (default 150)
+//   2: as 1 with a default of 0. The 150 ms only offset the old clock's error,
+//      and browsers already include output latency in their position.
+function currentTimingOffsetMs(stored, version) {
+    var value = stored === undefined || stored === null ? -150 : Number(stored) || 0;
+    var delay = (version || 0) >= 1 ? value : -value;
+    return (version || 0) < 2 && delay === 150 ? 0 : delay + 0;
+}
+
 function adjustedPositionMs(playbackPositionMs, lyricDelayMs) {
     var position = Number(playbackPositionMs) || 0;
     var delay = Number(lyricDelayMs) || 0;
@@ -99,25 +110,112 @@ function isWholeSecondSample(positionMs) {
     return Math.abs(pos - Math.round(pos / 1000) * 1000) < 1;
 }
 
-// Firefox/Zen MPRIS truncates Position to whole seconds (floor(t)). A sample S
-// is consistent with any true playback time in [S, S + 1000). Once the local
-// clock is boundary-calibrated, keep it untouched while inside [S - 80, S + 1080]
-// so 1-second polling never drags it back toward floor(t).
-function reconcileQuantizedPositionMs(projectedPositionMs, samplePositionMs, maxCorrectionMs, snapThresholdMs) {
-    var projected = Number(projectedPositionMs) || 0;
-    var sample = Number(samplePositionMs) || 0;
-    var jitterMs = 80;
-    var lower = sample - jitterMs;
-    var upper = sample + 1000 + jitterMs;
-    if (projected >= lower && projected <= upper) {
-        return Math.max(0, projected);
+// Continuous playback clock: position = offset + now * rate.
+//
+// Firefox/Zen report floor(position) in whole seconds, so a sample S served
+// somewhere in [requestedAt, receivedAt] only bounds the offset. Polling quickly
+// across one k -> k+1 boundary pins it ("locked"); afterwards one probe per
+// second, alternately just before and just after a boundary, notices when the
+// player moves its own clock (buffering at track start, output latency) and
+// triggers another lock. Players with sub-second positions are followed directly.
+function createPositionClock() {
+    return { offset: 0, rate: 1, lo: -Infinity, hi: Infinity, fresh: true,
+             locked: false, precise: false, lastSample: -1, probe: 0 };
+}
+
+function clockPositionMs(clock, now) {
+    return Math.max(0, clock.offset + now * clock.rate);
+}
+
+// Forget the bounds but keep the estimate: a metadata refresh in the middle of
+// a song must not make the lyrics jump while the boundary is found again.
+function unlockClock(clock) {
+    clock.lo = -Infinity;
+    clock.hi = Infinity;
+    clock.locked = false;
+    clock.precise = false;
+    clock.lastSample = -1;
+}
+
+function setClockPosition(clock, positionMs, now) {
+    unlockClock(clock);
+    clock.offset = positionMs - now * clock.rate;
+    clock.fresh = false;
+}
+
+function setClockRate(clock, rate, now) {
+    var safeRate = Math.max(0.1, Number(rate) || 1);
+    if (safeRate === clock.rate) return;
+    var position = clockPositionMs(clock, now);
+    clock.rate = safeRate;
+    var fresh = clock.fresh;
+    setClockPosition(clock, position, now);
+    clock.fresh = fresh;
+}
+
+function observeClockSample(clock, sampleMs, requestedAt, receivedAt) {
+    var sample = Math.max(0, Number(sampleMs) || 0);
+    var changed = sample !== clock.lastSample;
+    var ticked = clock.lastSample >= 0 && sample === clock.lastSample + 1000;
+    clock.lastSample = sample;
+
+    if (clock.precise || !isWholeSecondSample(sample)) {
+        // An unchanged value is a cached one, not a new measurement.
+        if (!changed) return;
+        var projected = clockPositionMs(clock, receivedAt);
+        var position = clock.fresh || !clock.precise ? sample
+                     : reconcilePositionMs(projected, sample, 45, 1200);
+        clock.offset = position - receivedAt * clock.rate;
+        clock.precise = true;
+        clock.locked = true;
+        clock.fresh = false;
+        return;
     }
-    var target = projected < lower ? sample : (sample + 1000);
-    var difference = target - projected;
-    if (Math.abs(difference) >= snapThresholdMs) {
-        return Math.max(0, sample);
+
+    var lower = sample - receivedAt * clock.rate;
+    var upper = sample + 1000 - requestedAt * clock.rate;
+
+    if (clock.locked) {
+        var error = Math.max(lower, Math.min(upper, clock.offset)) - clock.offset;
+        clock.offset += error;
+        if (Math.abs(error) <= 25) return;
+        unlockClock(clock);
+        clock.lastSample = sample;
     }
-    return Math.max(0, projected + Math.max(-maxCorrectionMs, Math.min(maxCorrectionMs, difference)));
+
+    // Only a k -> k+1 tick proves the player is running: while it buffers, the
+    // same value is confirmed again and again and the bounds shrink regardless.
+    var lo = ticked ? lower : Math.max(clock.lo, lower);
+    var hi = Math.min(clock.hi, upper);
+    if (lo > hi) {
+        // Seek or stall: the older bounds describe a different clock.
+        lo = lower;
+        hi = upper;
+    }
+    clock.lo = lo;
+    clock.hi = hi;
+    if (ticked && hi - lo <= 250 * clock.rate) {
+        clock.offset = (lo + hi) / 2;
+        clock.locked = true;
+        clock.fresh = false;
+    } else if (clock.fresh || clock.offset < lo - 200 || clock.offset > hi + 200) {
+        clock.offset = lower + (sample > 0 ? 500 : 0);
+        clock.fresh = false;
+    } else {
+        clock.offset = Math.max(lo, Math.min(hi, clock.offset));
+    }
+}
+
+// Delay until the next steady-state probe, just before or after a boundary. The
+// close pair trims the lock; the wide pair exceeds the 25 ms tolerance, so a
+// player that moved its clock is noticed and locked again.
+var CLOCK_PROBE_GUARDS_MS = [-12, 12, -45, 45];
+function nextClockProbeDelayMs(clock, now) {
+    if (clock.precise || !clock.locked) return 1000;
+    var guard = CLOCK_PROBE_GUARDS_MS[clock.probe++ % CLOCK_PROBE_GUARDS_MS.length];
+    var position = clock.offset + now * clock.rate;
+    var boundary = Math.ceil((position + 500 * clock.rate) / 1000) * 1000;
+    return Math.max(100, Math.round((boundary - position) / clock.rate + guard));
 }
 
 function parseTTMLTime(t) {
