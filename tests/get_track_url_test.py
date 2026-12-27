@@ -3,8 +3,18 @@
 
 import importlib.util
 from pathlib import Path
+import sys
+import types
 import unittest
 from unittest.mock import patch
+
+try:
+    import dbus  # noqa: F401
+except ModuleNotFoundError:
+    # These tests fake every bus call, so CI does not need dbus-python.
+    stub = types.ModuleType("dbus")
+    stub.DBusException = type("DBusException", (Exception,), {})
+    sys.modules["dbus"] = stub
 
 
 SPEC = importlib.util.spec_from_file_location(
