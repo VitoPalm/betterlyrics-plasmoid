@@ -33,8 +33,8 @@ KCM.SimpleKCM {
     property int cfg_timingOffsetMsDefault
     // Internal migration marker: it must participate in the KCM contract so
     // opening and accepting settings never drops it back to the legacy mode.
-    property int cfg_timingOffsetSemanticsVersion: 1
-    property int cfg_timingOffsetSemanticsVersionDefault: 1
+    property int cfg_timingOffsetSemanticsVersion: 2
+    property int cfg_timingOffsetSemanticsVersionDefault: 2
     property alias cfg_enableWobble: enableWobbleCheckBox.checked
     property bool cfg_enableWobbleDefault
     property alias cfg_enableShadow: enableShadowCheckBox.checked
@@ -51,10 +51,10 @@ KCM.SimpleKCM {
     Component.onCompleted: {
         // The schema retains the old sign/default solely so main.qml can
         // identify pre-1.2.0 installations. Inside the new settings UI,
-        // Defaults must always mean a 150 ms delay under the new convention.
-        cfg_timingOffsetMsDefault = 150;
-        cfg_timingOffsetSemanticsVersion = 1;
-        cfg_timingOffsetSemanticsVersionDefault = 1;
+        // Defaults must always mean no extra delay.
+        cfg_timingOffsetMsDefault = 0;
+        cfg_timingOffsetSemanticsVersion = 2;
+        cfg_timingOffsetSemanticsVersionDefault = 2;
     }
 
     Kirigami.FormLayout {

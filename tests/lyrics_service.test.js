@@ -64,10 +64,65 @@ assert.equal(context.reconcilePositionMs(10000, 9900, 45, 1200), 9955);
 assert.equal(context.reconcilePositionMs(10000, 7000, 45, 1200), 7000); // seek
 assert.equal(context.isWholeSecondSample(45000), true);
 assert.equal(context.isWholeSecondSample(45250), false);
-assert.equal(context.reconcileQuantizedPositionMs(45620, 45000, 45, 1200), 45620); // inside [S, S+1000) stays untouched
-assert.equal(context.reconcileQuantizedPositionMs(44800, 45000, 45, 1200), 44845); // behind S nudges forward
-assert.equal(context.reconcileQuantizedPositionMs(46200, 45000, 45, 1200), 46155); // ahead of S+1000 nudges back
-assert.equal(context.reconcileQuantizedPositionMs(45620, 40000, 45, 1200), 40000); // seek snaps
+
+assert.equal(context.currentTimingOffsetMs(undefined, 0), 0); // untouched legacy default
+assert.equal(context.currentTimingOffsetMs(-150, 0), 0);
+assert.equal(context.currentTimingOffsetMs(-300, 0), 300);
+assert.equal(context.currentTimingOffsetMs(150, 1), 0); // migrated default
+assert.equal(context.currentTimingOffsetMs(-100, 1), -100); // chosen value
+assert.equal(context.currentTimingOffsetMs(150, 2), 150);
+
+// Drive the clock exactly as main.qml does: a value is signalled only when it
+// changed, otherwise it is confirmed by the next request.
+function runClock(truth, { seconds, phase = 0, step = 1, latency = 2, sampleOf = p => Math.floor(p / 1000) * 1000,
+                           clock = context.createPositionClock(), start = 1.8e12 }) {
+    let requestedAt = 0, cached = -1, polls = 0;
+    const errors = [];
+    let next = start + phase, acquiring = true;
+    for (let now = start + phase; now < start + seconds * 1000; now += step) {
+        if (now >= next) {
+            if (requestedAt) context.observeClockSample(clock, cached, requestedAt, now);
+            requestedAt = now;
+            polls++;
+            const sample = sampleOf(truth(now + latency / 2 - start));
+            if (sample !== cached) {
+                cached = sample;
+                context.observeClockSample(clock, cached, requestedAt, now + latency);
+            }
+            acquiring = !clock.locked;
+            next = now + (acquiring ? 40 : context.nextClockProbeDelayMs(clock, now));
+        }
+        errors.push([now - start, context.clockPositionMs(clock, now) - truth(now - start)]);
+    }
+    return { errors, polls, clock,
+             worst: (from, to = Infinity) => Math.max(...errors.filter(([t]) => t >= from && t < to).map(([, e]) => Math.abs(e))) };
+}
+// Track start recorded from Zen over Bluetooth: 0 is held while buffering, and
+// at ~5.4 s the player moves its own clock back by 186 ms.
+const zenStart = t => t < 1267 ? 0 : t < 5400 ? t - 1267 : t - 1453;
+for (const phase of [0, 7, 13, 21, 34, 39]) {
+    const run = runClock(zenStart, { seconds: 60, phase });
+    assert.ok(run.worst(2400, 5400) <= 30, `locks after buffering (${run.worst(2400, 5400)})`);
+    assert.ok(run.worst(9500) <= 30, `follows the player's correction (${run.worst(9500)})`);
+    assert.ok(run.polls < 170, `returns to 1 Hz polling (${run.polls})`);
+}
+// Seek, slow D-Bus replies, playback rate and joining mid-song.
+assert.ok(runClock(t => t < 20000 ? 33400 + t : 120000 + t, { seconds: 40 }).worst(24000) <= 30);
+assert.ok(runClock(t => 33400 + t, { seconds: 30, latency: 30 }).worst(2000) <= 40);
+{
+    const clock = context.createPositionClock();
+    context.setClockRate(clock, 1.5, 1.8e12);
+    assert.ok(runClock(t => 33400 + t * 1.5, { seconds: 30, clock }).worst(2000) <= 45);
+}
+// Mid-song metadata refresh keeps the estimate instead of jumping.
+{
+    const run = runClock(t => 33400 + t, { seconds: 5 });
+    context.unlockClock(run.clock);
+    context.observeClockSample(run.clock, 38000, 1.8e12 + 5000, 1.8e12 + 5001);
+    assert.ok(Math.abs(context.clockPositionMs(run.clock, 1.8e12 + 5001) - 38401) <= 30);
+}
+// Sub-second players are followed directly, including an initial exact 0.
+assert.ok(runClock(t => t, { seconds: 30, sampleOf: p => p }).worst(100) <= 5);
 
 const timeline = [
     { startTimeMs: 1000, durationMs: 1500 },
